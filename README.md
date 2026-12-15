@@ -10,6 +10,82 @@ Refunding on a timeout that actually succeeded gives away free airtime. Never re
 
 ---
 
+## The logic
+
+### The core problem
+
+A bill payment changes **two systems we can't update together**: our wallet database, and the biller's system. There is no shared transaction between them, so there will always be moments where one has changed and the other hasn't, or where we simply don't know what the other side did (a timeout). The design can't remove those moments. What it can do is decide **which way they fail**, and make sure every uncertain payment ends up resolved correctly.
+
+Every decision below follows from that.
+
+### Principle 1: Take the money first, then call the biller
+
+The wallet is debited **before** the biller is called. The alternative, calling first and debiting after, risks the customer getting airtime they can't pay for: two payments could both be sent to the biller and then the second debit finds the balance already spent. Debiting first means the worst case is that we're briefly holding the customer's money, which we can always give back. We can't take back airtime.
+
+### Principle 2: Judge each biller response by what it *proves*
+
+The biller's answers fall into three groups, and the action depends only on which group a response is in:
+
+| The response **proves**… | Biller responses | What we do |
+|---|---|---|
+| The bill **was paid** | `200 SUCCESS` | Mark `SUCCESSFUL`. Done. |
+| The bill **was not** paid | `200 FAILED`, `400` invalid request | Mark `FAILED` and **refund**. Done. |
+| **Nothing** (yet) | `200 PENDING`, `5xx`, timeout, connection error, unreadable body, unknown status, `409` | **Hold the money and find out.** No refund. |
+
+The key point is the third row. The biller's own docs say a `5xx` means the payment "may or may not have been processed". The mock proves it: one customer gets a `504` even though the payment went through. So an error is **not** a failure. Treating it as one would refund money for airtime that was delivered.
+
+### Principle 3: When unsure, ask, don't guess
+
+Uncertain payments (`PENDING` / `UNKNOWN`) are picked up by a background **reconciler**, which asks the biller `GET /v1/payments/{requestRef}`:
+
+- **It has a final answer** (`SUCCESS` / `FAILED`): apply it (refund if failed).
+- **It says `404`** (no record): our original request never landed, so it's safe to send it again.
+- **Still pending or erroring:** wait and ask again later, with growing gaps (2s, 4s, 8s … up to 5 min).
+- **Still no answer after 20 tries:** stop and flag `MANUAL_REVIEW` for a human. The money is **not** auto-refunded, because "we couldn't find out" still isn't proof it failed.
+
+### Principle 4: Every retry must be safe to repeat
+
+Retries happen at two levels, and each has its own protection against double-charging:
+
+1. **Customer → us:** the customer's app may double-tap or retry after a network blip. The required `Idempotency-Key` header means the second request returns the **original** payment instead of creating a new one. A database unique constraint enforces this even if both requests arrive at the same instant.
+2. **Us → biller:** each payment gets one `requestRef` that is **reused on every retry**. If we re-send a payment the biller already has, it answers `409 Duplicate` instead of charging twice. That's what makes "404 → re-send" safe even if the original was just slow.
+
+### Principle 5: Money and status change together, or not at all
+
+Changes that belong together happen in **one database transaction**:
+
+- *Create payment + debit wallet + write ledger entry*: there's never a debit without a payment record, or the reverse.
+- *Mark FAILED + refund wallet + write ledger entry*: a failed payment is always refunded, and only ever once. Once a payment is final it can never change again, so a refund can't be applied twice.
+
+The biller HTTP call deliberately happens **between** transactions, never inside one. Holding a database lock while waiting up to 5 seconds on a third party would slow everything down.
+
+### Principle 6: Concurrent payments can't overspend
+
+The debit is a single SQL statement that checks and subtracts at once:
+
+```sql
+UPDATE wallets SET balance = balance - :amount WHERE id = :id AND balance >= :amount
+```
+
+If it updates 0 rows, the funds were insufficient. Because the check and the subtraction are one atomic step, two simultaneous payments can't both see "enough money". A test fires 10 parallel ₦200 payments at a ₦1,000 wallet: exactly 5 succeed and the balance ends at ₦0.00, never negative.
+
+### "What if it breaks here?"
+
+| Failure | What happens |
+|---|---|
+| Customer has insufficient funds | Rejected with `422` before anything is debited or sent to the biller. |
+| Customer taps "Pay" twice | Same `Idempotency-Key` → the original payment is returned and charged once. |
+| Biller says `FAILED` or `400` | Refunded immediately, in the same transaction as the status change. |
+| Biller says `PENDING` | `202` to the customer; the reconciler polls until it's final. |
+| Biller returns `500` and never recorded it | `UNKNOWN`, no refund → reconciler gets `404` → re-sends with the same `requestRef` → `SUCCESS`. |
+| Biller times out but **did** process it | `UNKNOWN`, no refund → reconciler gets `SUCCESS` → done, nothing sent twice. |
+| Biller is completely down | Each payment becomes `UNKNOWN` (money held) and is retried with backoff; `MANUAL_REVIEW` after max attempts. |
+| **Our service crashes** after debiting but before calling the biller | The payment is left in `PROCESSING` with a "check by" time 60s ahead. The reconciler picks it up, gets `404`, and sends it. (With a persistent database; see trade-offs.) |
+| Our service crashes after the biller answered but before we saved it | Same as above: still `PROCESSING` → reconciler asks the biller → applies the real answer. |
+| The request thread and the reconciler update the same payment at once | Optimistic locking (`@Version`): one update wins and the other re-reads. Final states are never changed, so no double refund. |
+
+---
+
 ## How to run it
 
 **Prerequisites:** Java 21 and Docker (for the mock biller). Maven is not needed because the wrapper (`mvnw`) downloads it.
